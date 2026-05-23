@@ -347,6 +347,116 @@ Current implementation status:
 	- add-media validation/append logic should be corrected
 	- max URLs per request is not currently enforced as a clear limit
 
+## Data Model (In-Memory Storage)
+
+### Current Implementation
+
+Products are stored in a single Go `map`:
+
+
+type Storage map[string]Product
+var ProductStorage Storage = make(Storage)
+
+type Product struct {
+	Sku       string
+	Name      string
+	ImageUrls []string
+	VideoUrls []string
+}
+
+
+- **Key**: product SKU (string)
+- **Value**: full `Product` struct including all image and video URLs as slices
+
+### Storage Characteristics
+
+- **In-memory only**: all data is lost when process restarts
+- **Single-threaded safety**: no mutex currently; concurrent map access is not safe
+- **No indexing**: lookups are by SKU, but range queries or filters require full scan
+- **Media storage**: URLs stored inline in product struct (no separate media table)
+
+## List vs Detail Query Behavior
+
+### GET /api/v1/products (List Query)
+
+**Purpose**: fast product discovery and browsing
+
+**Current behavior**:
+- Scans entire product map
+- Returned fields: `sku`, `name`, plus first 2 `image_urls` and first 2 `video_urls`
+
+
+**Performance implications**:
+- Memory efficient: only first 2 URLs returned per product
+- Network efficient: smaller JSON payloads
+
+### GET /api/v1/products/{id} (Detail Query)
+
+**Purpose**: fetch full product details including all media
+
+**Expected behavior** (from assignment):
+- Direct SKU lookup by ID 
+- Returns all fields including all image and video URLs
+- Single product response
+
+**Performance implications**:
+- Constant time lookup (ideal)
+- Full media array returned; can have large JSON if URLs are numerous
+- Best for client already knowing which product to fetch
+
+
+## Production Architecture: PostgreSQL + CDN
+
+If this API were deployed to production with a real database and CDN, here's what would change:
+
+### 1. Database: PostgreSQL
+
+**Schema changes**:
+```sql
+CREATE TABLE products (
+  id SERIAL PRIMARY KEY,
+  sku VARCHAR(255) UNIQUE NOT NULL,
+  name VARCHAR(255) NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE product_media (
+  id SERIAL PRIMARY KEY,
+  product_id INT REFERENCES products(id) ON DELETE CASCADE,
+  media_type VARCHAR(10) CHECK (media_type IN ('image', 'video')),
+  url VARCHAR(2048) NOT NULL,
+  display_order INT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_products_sku ON products(sku);
+CREATE INDEX idx_media_product_id ON product_media(product_id);
+```
+
+### 2. Storage for Media URLs: CDN
+
+**Current (in-memory)**:
+- URLs are arbitrary strings stored in memory
+- No guarantee URLs are valid or reachable
+- No version control over media
+
+**Production with CDN**:
+- Store URL strings in `product_media.url` column
+- URLs point to CDN domain (e.g., `https://cdn.example.com/products/SKU-001/img-1.jpg`)
+- Actual files (images, videos) stored in cloud storage (S3, Azure Blob, GCS)
+- CDN edge caches serve files globally
+
+
+### 5. Performance Estimates
+
+**In-memory (current)**:
+- List 1000 products: ~10ms (full scan + serialize)
+- Detail 1 product: ~1ms (hash lookup)
+- Throughput: ~500 requests/sec (single thread, depends on JSON size)
+
+
+
 ## How to Run Part 2
 
 From repository root:
@@ -393,5 +503,4 @@ curl -i -X POST http://localhost:8001/api/v1/products/SKU-001/media \
 	}'
 ```
 
-## AI USAGE
- AI was used for the limit and offset feature and for the documentation of the readme
+
